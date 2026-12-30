@@ -7,125 +7,8 @@
 #include <RunningMedian.h>
 
 #include "LocalSettings.h"
-
-#define BATTERY_VOLTAGE_PIN 0
-#define SOUNDER_PIN 2
-#define SENSOR_POWER_PIN 3
-#define TEST_PIN GPIO_NUM_4
-#define ADD_I2C 0x77
-#define BUTTON_PIN_BITMASK(GPIO) (1ULL << GPIO) // 2 ^ GPIO_NUMBER in hex
-
-#define BATTERY_FULL 3.85
-#define LOW_BATTERY_VOLTAGE 3.40
-#define VERY_LOW_BATTERY_VOLTAGE 3.30
-#define CRITICALLY_LOW_BATTERY_VOLTAGE 3.20
-#define uS_TO_S_FACTOR 1000000ULL /* Conversion factor for micro seconds to seconds */
-#define FULL_POWER_TIME_TO_SLEEP 10   /* Time ESP32 will go to sleep (in seconds) */
-#define NORMAL_TIME_TO_SLEEP 30   /* Time ESP32 will go to sleep (in seconds) when under battery power */
-#define WARNING_TIME_TO_SLEEP 3  /* Time ESP32 will go to sleep if in warning condition (in seconds) */
-#define HIGH_TIME_TO_SLEEP 1      /* Time ESP32 will go to sleep if in high alarm condition (in seconds) */
-#define CRITICAL_TIME_TO_SLEEP 1  /* Time ESP32 will go to sleep in critical alarm (in seconds) */
-
-#define FLASH_LED true
-#define CACHE_SIZE 32   // Number of results that are cached
-#define RESULTS_LEN 100 // Number of chars in a result string that are cached
-#define FILTER_SIZE 9
-#define BATTERY_HISTORY_SIZE 5 // Number of previous battery voltages to get the median over
-
-// Reducer response is x10 for 50ppm, x100 for 1000ppm
-//  CO ~x2 for 10ppm (9ppm is safe limit for CO)
-#define CO_WARNING_THRESHOLD 0.85
-// CO 10x == 50ppm is safe 8 hour limit
-#define CO_HIGH_THRESHOLD 0.7
-// CO 12.5x ~= 70ppm is critical limit
-#define CO_CRITICAL_THRESHOLD 0.5
-// NH3 25ppm recommended max, 35ppm is 15 min max, 50ppm is critical
-#define NH3_REDUCER_WARNING_THRESHOLD 0.8
-#define NH3_REDUCER_HIGH_THRESHOLD 0.6
-#define NH3_REDUCER_CRITICAL_THRESHOLD 0.4
-#define NH3_NH3_WARNING_THRESHOLD 0.8
-#define NH3_NH3_HIGH_THRESHOLD 0.6
-#define NH3_NH3_CRITICAL_THRESHOLD 0.4
-// NO2 max limit is 1ppm, 3ppm is high, 5 ppm is critical
-// No2 ~x7 for 1
-#define NO2_WARNING_THRESHOLD 5
-// NO2 x20 for 3
-#define NO2_HIGH_THRESHOLD 10
-// NO2 x30 for 5
-#define NO2_CRITICAL_THRESHOLD 20
-
-GasBreakout gas(Wire, 0x19);
-RunningMedian medianFilter(FILTER_SIZE);
-RunningMedian medianBatteryFilter(BATTERY_HISTORY_SIZE);
-
-const float alpha = 0.1; // Smoothing factor (adjust as needed)
-float filteredGasR = 0;
-
-RTC_NOINIT_ATTR struct
-{
-  // Temp circular buffer for results strings, to send to control station when half full
-  char resultsCache[CACHE_SIZE][RESULTS_LEN];
-  // When the sample was gathered, based on total active time
-  // We are only interested in sending the delta between now and then - the controlstation will turn this into wall clock time
-  unsigned long resultsTimestamp[CACHE_SIZE];
-  // Number of results in buffer not sent
-  uint8_t resultsCacheCnt;
-  // crude way of determining if powered on -
-  // lastCacheCnt should be (resultsCacheCnt - 1) or 7 or 0 if resultsCacheCnt = 0,
-  // otherwise we have been powered on and so need to reset everything
-  uint8_t lastCacheCnt;
-  // Total time since last power on event, including sleep time
-  unsigned long activeTimeMs;
-  // Used to initialise filters after power on
-  uint8_t powerOnCnt;
-  // Last alarm status - to allow for some time deadbanding
-  uint8_t lastNH3AlarmStatus;
-  // Whether the current critical alarm has been acknowledged and so whether sounder should be on or off
-  bool criticalAlarmAcked;
-  // Used to create a median filter to filter out sporadic large values
-  uint8_t filterCnt;
-  float reducerRawValues[FILTER_SIZE];
-  float nh3RawValues[FILTER_SIZE];
-  float oxRawValues[FILTER_SIZE];
-  // Totals used to create the current average to determine if a reading is above normal.
-  // After a count of a 1000, the total and sample count is divided by 10 to give an historic average that is more sensitive to gradual trends in recent data
-  float totalReducer;
-  float totalNh3;
-  float totalOx;
-  float totalSampleCnt;
-  // Average out last samples of battery voltage to ensure we dont shutdown too early if get a rogue result
-  float batteryVoltageHistory[BATTERY_HISTORY_SIZE];
-} cache;
-
-int readResponse(NetworkClient *client)
-{
-  unsigned long timeout = millis();
-  while (client->available() == 0)
-  {
-    if (millis() - timeout > 5000)
-    {
-      Serial.println(">>> Client Timeout !");
-      client->stop();
-      return -1;
-    }
-  }
-  int charsReturned = client->available();
-  // Read all the lines of the reply from server and print them to Serial
-  int ok = -1;
-  while (client->available())
-  {
-    String line = client->readStringUntil('\r');
-    // Look for OK
-    ok = line.indexOf("200 OK");
-    // Serial.print(line);
-    if (ok > 0)
-    {
-      client->flush();
-      break;
-    }
-  }
-  return ok;
-}
+#include "gas_settings.h"
+#include "comms.h"
 
 float readBattery(bool powerOn)
 {
@@ -315,21 +198,20 @@ GasBreakout::Reading readSensor()
     gasReady = gas.initialise();
     if (gasReady)
     {
-      if (Serial)
-        Serial.println("MICS6814 - Initialised");
       reading = gas.readAll();
-      if (Serial)
+      if (D_Serial)
       {
-        Serial.print("Reducing:");
-        Serial.print(reading.reducing / 1000);
-        Serial.print(",");
+        D_println("MICS6814 - Initialised");
+        D_print("Reducing:");
+        D_print(reading.reducing / 1000);
+        D_print(",");
         // Serial.print("NH3 (+ H2, C3H8): ");
-        Serial.print("NH3:");
-        Serial.print(reading.nh3 / 1000);
-        Serial.print(",");
+        D_print("NH3:");
+        D_print(reading.nh3 / 1000);
+        D_print(",");
         // Serial.print("Ox (NO2, NO, C2H50H)): ");
-        Serial.print("Ox:");
-        Serial.println(reading.oxidising / 1000);
+        D_print("Ox:");
+        D_println(reading.oxidising / 1000);
       }
       // Filter values
       cache.reducerRawValues[cache.filterCnt] = reading.reducing;
@@ -347,10 +229,10 @@ GasBreakout::Reading readSensor()
         medianFilter.add(cache.reducerRawValues[i]);
       }
       reading.reducing = medianFilter.getMedian();
-      if (Serial)
+      if (D_Serial)
       {
-        Serial.print("Median Reducing: ");
-        Serial.println(reading.reducing / 1000);
+        D_print("Median Reducing: ");
+        D_println(reading.reducing / 1000);
       }
       medianFilter.clear();
       for (int i = 0; i < FILTER_SIZE; i++)
@@ -367,8 +249,8 @@ GasBreakout::Reading readSensor()
     }
     else
     {
-      if (Serial)
-        Serial.println("MICS6814 - Not Initialised");
+      if (D_Serial)
+        D_println("MICS6814 - Not Initialised");
       delay(100);
     }
   }
@@ -388,9 +270,9 @@ void cacheResults(uint8_t alarmStatus, float batteryVoltage, GasBreakout::Readin
   resultStr += "&redp=" + String(reducerChgPerc) + "&nh3p=" + String(nh3ChgPerc) + "&oxp=" + String(oxChgPerc);
   // Add to cache in RTC
   resultStr.toCharArray(cache.resultsCache[cache.resultsCacheCnt], RESULTS_LEN);
-  cache.resultsTimestamp[cache.resultsCacheCnt] = cache.activeTimeMs + millis();
-  if (Serial)
-    Serial.println("Time: " + String(cache.resultsTimestamp[cache.resultsCacheCnt]) + " Result: " + String(cache.resultsCacheCnt) + " Caching len: " + String(resultStr.length()));
+  cache.resultsTimestamp[cache.resultsCacheCnt] = cache.activeTimeMs;
+  if (D_Serial)
+    D_println("Time: " + String(cache.resultsTimestamp[cache.resultsCacheCnt]) + " Result: " + String(cache.resultsCacheCnt) + " Caching len: " + String(resultStr.length()));
   cache.lastCacheCnt = cache.resultsCacheCnt;
   cache.resultsCacheCnt++;
   if (cache.resultsCacheCnt >= CACHE_SIZE)
@@ -407,99 +289,13 @@ void cacheResults(uint8_t alarmStatus, float batteryVoltage, GasBreakout::Readin
   }
 }
 
-void sendResults()
-{
-  if (Serial)
-    Serial.println("Sending results: " + String(cache.resultsCacheCnt));
-  WiFi.setTxPower(WIFI_POWER_7dBm);
-  WiFi.begin(ssid, password);
-  int maxWait = 5000; // max wait for connection of 5seconds
-  while (WiFi.status() != WL_CONNECTED && maxWait > 0)
-  {
-    delay(200);
-    maxWait -= 200;
-    Serial.print(WiFi.status());
-  }
-  if (WiFi.status() == WL_CONNECTED)
-  {
-    if (Serial)
-    {
-      Serial.println("");
-      Serial.println("WiFi connected");
-      Serial.println("IP address: ");
-      Serial.println(WiFi.localIP());
-    }
-
-    NetworkClient client;
-    // String footer = String(" HTTP/1.1\r\n") + "Host: " + String(host) + "\r\n" + "Connection: close\r\n\r\n";
-    String footer = String(" HTTP/1.1\r\n");
-    int msgsSent = 0;
-    int retVal = 0;
-    for (int i = 0; i < cache.resultsCacheCnt && retVal >= 0; i++)
-    {
-      if (client.connect(host, httpPort))
-      {
-        unsigned long now = cache.activeTimeMs + millis();
-        long delta = now - cache.resultsTimestamp[i];
-        if (delta < 0)
-        {
-          // time has rolled over - just use the sampleTime
-          delta = now;
-        }
-        if (Serial) 
-          Serial.println("Sample: " + String(i) + " Time: " + String(cache.resultsTimestamp[i]) + " Delta: " + String(delta));
-        client.println("GET /airqual?&delta=" + String(delta) + String(cache.resultsCache[i]) + footer);
-        client.println();
-        retVal = readResponse(&client);
-        if (retVal < 0)
-        {
-          // Message failed to be send - stop sending
-          break;
-        }
-        else
-        {
-          msgsSent++;
-        }
-        client.stop();
-      }
-    }
-    if (msgsSent == cache.resultsCacheCnt)
-    {
-      cache.resultsCacheCnt = 0;
-      cache.lastCacheCnt = 0;
-    }
-    else if (msgsSent > 0)
-    {
-      // Some havent been sent - shuffle down to send later
-      int numToShuffle = cache.resultsCacheCnt - msgsSent;
-      for (int i = 0; i < numToShuffle; i++)
-      {
-        for (int j = 0; j < RESULTS_LEN; j++)
-        {
-          cache.resultsCache[i][j] = cache.resultsCache[msgsSent + i][j];
-        }
-      }
-      cache.resultsCacheCnt = numToShuffle;
-      cache.lastCacheCnt = numToShuffle - 1;
-    }
-    WiFi.disconnect(true);
-  }
-  else
-  {
-    if (Serial)
-    {
-      Serial.println("");
-      Serial.println("WiFi failed to connect in time");
-    }
-  }
-}
-
 void powerOn()
 {
+  D_println("Power on / reset");
   cache.resultsCacheCnt = 0;
   cache.lastCacheCnt = 0;
   cache.activeTimeMs = 0;
-  for (int i; i < FILTER_SIZE; i++)
+  for (int i=0; i < FILTER_SIZE; i++)
   {
     cache.reducerRawValues[i] = 0;
     cache.nh3RawValues[i] = 0;
@@ -516,20 +312,12 @@ void powerOn()
   readBattery(true);
 }
 
-/*
- * Setup is called each time the controller wakes up from a deep sleep so all of the logic is here
- */
-
 void setup(void)
 {
-  Serial.begin(115200);
-  if (Serial)
-  {
-    Serial.println("Setup start");
-  }
-  // See if the test button has been pressed - if so turn on the sounder
+  D_SerialBegin(115200);
+  D_println("Setup start");
+
   pinMode(TEST_PIN, INPUT_PULLUP);
-  bool inTestMode = !digitalRead(TEST_PIN);
   pinMode(LED_BUILTIN, OUTPUT);
   pinMode(SOUNDER_PIN, OUTPUT);
   digitalWrite(SOUNDER_PIN, LOW); // Turn sounder off
@@ -538,37 +326,54 @@ void setup(void)
   digitalWrite(SENSOR_POWER_PIN, HIGH);
   delay(200);   // Let sensor power up
   Wire.begin(); // I2C mode
+  delay(200);   // Let sensor power up
+  powerOn();
   if (esp_reset_reason() == ESP_RST_POWERON)
   {
-    Serial.printf("ESP was just switched ON\r\n");
+    D_printf("ESP was just switched ON\r\n");
     if (FLASH_LED)
     {
       digitalWrite(LED_BUILTIN, HIGH); // We have a USB power on - turn the LED on
     }
-    powerOn();
   }
-  else if (Serial && esp_reset_reason() == ESP_RST_DEEPSLEEP)
+  if (esp_reset_reason() == ESP_RST_SW)
+  {
+    D_println("ESP was reset by software");
+  }
+  else if (esp_reset_reason() == ESP_RST_BROWNOUT)
+  {
+    D_println("ESP was reset due to brownout detector");
+  }
+  else if (esp_reset_reason() == ESP_RST_EXT)
+  {
+    D_println("ESP was reset by external pin (not applicable for ESP32)");
+  }
+  else if (esp_reset_reason() == ESP_RST_PANIC)
+  {
+    D_println("ESP was reset by exception/panic");
+  }
+  else if (esp_reset_reason() == ESP_RST_DEEPSLEEP)
   {
     int wakeup_reason = esp_sleep_get_wakeup_cause();
     switch (wakeup_reason)
     {
     case ESP_SLEEP_WAKEUP_EXT0:
-      Serial.println("Wakeup caused by external signal using RTC_IO");
+      D_println("Wakeup caused by external signal using RTC_IO");
       break;
     case ESP_SLEEP_WAKEUP_EXT1:
-      Serial.println("Wakeup caused by external signal using RTC_CNTL");
+      D_println("Wakeup caused by external signal using RTC_CNTL");
       break;
     case ESP_SLEEP_WAKEUP_TIMER:
-      Serial.println("Wakeup caused by timer");
+      D_println("Wakeup caused by timer");
       break;
     case ESP_SLEEP_WAKEUP_TOUCHPAD:
-      Serial.println("Wakeup caused by touchpad");
+      D_println("Wakeup caused by touchpad");
       break;
     case ESP_SLEEP_WAKEUP_ULP:
-      Serial.println("Wakeup caused by ULP program");
+      D_println("Wakeup caused by ULP program");
       break;
     default:
-      Serial.printf("Wakeup was not caused by deep sleep: %d\n", wakeup_reason);
+      D_printf("Wakeup was not caused by deep sleep: %d\n", wakeup_reason);
       break;
     }
   }
@@ -578,13 +383,16 @@ void setup(void)
   }
   else
   {
-    if (Serial)
-      Serial.println("Last result count: " + String(cache.lastCacheCnt) + " does not match cache count: " + String(cache.resultsCacheCnt) + " - forcing variable setup");
+    D_println("Last result count: " + String(cache.lastCacheCnt) + " does not match cache count: " + String(cache.resultsCacheCnt) + " - forcing variable setup");
     powerOn();
   }
-  bool stayAwake = false;
-  float batteryVoltage = 0.0;
-  stayAwake = false;
+}
+
+void loop(void)
+{
+  D_printf("Loop start: %d - %d\n", millis(), cache.activeTimeMs);
+  // See if the test button has been pressed - if so turn on the sounder
+  bool inTestMode = !digitalRead(TEST_PIN);
   if (inTestMode)
   {
     // Turn on led and drive sounder while button is pressed
@@ -602,12 +410,10 @@ void setup(void)
   // read battery voltage
   batteryVoltage = readBattery(false);
   bool batteryFull = batteryVoltage >= BATTERY_FULL;
-  if ((Serial || batteryFull || cache.powerOnCnt > 0) && FLASH_LED)
+  if ((batteryFull || cache.powerOnCnt > 0) && FLASH_LED)
   {
     digitalWrite(LED_BUILTIN, HIGH); // Serial USB plugged in, we are on charge or have just been turned on - turn the LED on as not running from battery
   }
-  // if (Serial)
-  //   Serial.printf("Voltage: %4.3f V\r\n", batteryVoltage);
 
   int alarmStatus = 0;
   GasBreakout::Reading reading = readSensor();
@@ -620,46 +426,46 @@ void setup(void)
     // Stash reading in the cache
     cacheResults(alarmStatus, batteryVoltage, &reading);
   }
-  if (cache.powerOnCnt == 0 && !alarmStatus && !batteryFull)
-  {
-    // Only power off the sensor until we have a settled set of results after initial power up
-    // Also leave it on if there has been a significant change in sensor readings or we are on charge
-    // Otherwise turn off the power
-    digitalWrite(SENSOR_POWER_PIN, LOW); // Turn off  power to the sensor
-  }
+  // if (cache.powerOnCnt == 0 && !alarmStatus && !batteryFull)
+  // {
+  //   // Only power off the sensor until we have a settled set of results after initial power up
+  //   // Also leave it on if there has been a significant change in sensor readings or we are on charge
+  //   // Otherwise turn off the power
+  //   digitalWrite(SENSOR_POWER_PIN, LOW); // Turn off  power to the sensor
+  // }
   // Send cached data when half full or if there is an alarm or if battery critical and something to send
   if (cache.resultsCacheCnt >= CACHE_SIZE / 2 || (cache.resultsCacheCnt > 0 && ((alarmStatus & 0x7F) > 0 || batteryVoltage < CRITICALLY_LOW_BATTERY_VOLTAGE)))
   {
+    D_printf("Sending cached results: %d\n", cache.resultsCacheCnt);
     sendResults();
   }
   if (batteryFull && FLASH_LED)
   {
     digitalWrite(LED_BUILTIN, LOW);
   }
-  if (batteryVoltage < CRITICALLY_LOW_BATTERY_VOLTAGE)
-  {
-    // if battery is below LOW_BATTERY_VOLTAGE but still above CRITICALLY_LOW_BATTERY_VOLTAGE,
-    // stop doing the regular work
-    // when put on charge the device will wakeup after a while and recognize voltage is OK
-    // this way the battery can run low, put still wakeup without physical interaction
-    if (Serial)
-      Serial.println("Battery critically low, hibernating...");
+  // if (batteryVoltage < CRITICALLY_LOW_BATTERY_VOLTAGE)
+  // {
+  //   // if battery is below LOW_BATTERY_VOLTAGE but still above CRITICALLY_LOW_BATTERY_VOLTAGE,
+  //   // stop doing the regular work
+  //   // when put on charge the device will wakeup after a while and recognize voltage is OK
+  //   // this way the battery can run low, put still wakeup without physical interaction
+  //   D_println("Battery critically low, hibernating...");
 
-    // switch off everything that might consume power
-    //  esp_sleep_pd_config(ESP_PD_DOMAIN_RTC_PERIPH, ESP_PD_OPTION_OFF);
-    //  esp_sleep_pd_config(ESP_PD_DOMAIN_XTAL, ESP_PD_OPTION_OFF);
-    //  esp_sleep_pd_config(ESP_PD_DOMAIN_VDDSDIO, ESP_PD_OPTION_OFF);
+  //   // switch off everything that might consume power
+  //   //  esp_sleep_pd_config(ESP_PD_DOMAIN_RTC_PERIPH, ESP_PD_OPTION_OFF);
+  //   //  esp_sleep_pd_config(ESP_PD_DOMAIN_XTAL, ESP_PD_OPTION_OFF);
+  //   //  esp_sleep_pd_config(ESP_PD_DOMAIN_VDDSDIO, ESP_PD_OPTION_OFF);
 
-    // esp_sleep_pd_config(ESP_PD_DOMAIN_CPU, ESP_PD_OPTION_OFF);
+  //   // esp_sleep_pd_config(ESP_PD_DOMAIN_CPU, ESP_PD_OPTION_OFF);
 
-    // disable all wakeup sources
-    esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
+  //   // disable all wakeup sources
+  //   esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
 
-    cache.activeTimeMs += millis();
-    esp_deep_sleep_start();
+  //   cache.activeTimeMs += millis();
+  //   esp_deep_sleep_start();
 
-    return;
-  }
+  //   return;
+  // }
 
   uint64_t sleepTimeSecs = batteryFull ? FULL_POWER_TIME_TO_SLEEP : NORMAL_TIME_TO_SLEEP;
   if (cache.powerOnCnt > 0)
@@ -674,44 +480,28 @@ void setup(void)
   {
     // Reduce sleep time if there is something in the air...
     sleepTimeSecs = WARNING_TIME_TO_SLEEP;
-    if (alarmStatus & 0x02 || alarmStatus & 0x04 || alarmStatus == 0x10) {
+    if (alarmStatus & 0x02 || alarmStatus & 0x04 || alarmStatus == 0x10)
+    {
       sleepTimeSecs = HIGH_TIME_TO_SLEEP;
-    } else if (alarmStatus & 0x03 || alarmStatus & 0x0C || alarmStatus == 0x30) {
+    }
+    else if (alarmStatus & 0x03 || alarmStatus & 0x0C || alarmStatus == 0x30)
+    {
       sleepTimeSecs = CRITICAL_TIME_TO_SLEEP;
     }
-  } 
+  }
   if (alarmStatus == 0 && batteryVoltage < LOW_BATTERY_VOLTAGE)
   {
     // Not in alarm but battery is running low
-    if (Serial)
-      Serial.println("Battery low, sleeping for longer...");
+    D_println("Battery low, sleeping for longer...");
     // sleep ~3 minutes if battery is CRITICALLY_LOW_BATTERY_VOLTAGE to VERY_LOW_BATTERY_VOLTAGE
     // sleep ~1 minutes if battery is VERY_LOW_BATTERY_VOLTAGE to LOW_BATTERY_VOLTAGE
-    sleepTimeSecs = (batteryVoltage >= VERY_LOW_BATTERY_VOLTAGE) ? 1 * 60ULL : 3 * 60ULL;
+    sleepTimeSecs = (batteryVoltage >= VERY_LOW_BATTERY_VOLTAGE) ? 5ULL :  15ULL;
   }
-  //NOTE: The original design was for the device to use the sleep function to powerdown the MCU as well as power to the Sensor. 
-  //This allowed the device to run on battery power for over a month. However the sensitivity of the sensor was greatly reduced and the variablity of the resistance readings was too great
-  //to make accurate measurements of the gas levels. The datasheet for the sensor is only valid if the power is maintained on the device and so this has been changed to delay, rather than sleep 
-  //to keep the device powered when we have a good battery voltage, i.e. essentially on +5v supply. This makes the resistance readings much more stable and so sensitivity can be increased.
-  if (batteryFull || alarmStatus > 0) {
-    // Delay dont sleep, to keep sensor powered on
-    delay(sleepTimeSecs * 1000);
-    sleepTimeSecs = 0;
-  }
-  if (Serial)
-  {
-    Serial.println("Setup ESP32 to sleep for " + String(sleepTimeSecs) + " Seconds");
-    // Let Serial flush before sleeping
-    Serial.flush();
-    delay(2000);
-  }
-  esp_sleep_enable_timer_wakeup(sleepTimeSecs * uS_TO_S_FACTOR);
-  esp_sleep_enable_ext1_wakeup_io(BUTTON_PIN_BITMASK(TEST_PIN), ESP_EXT1_WAKEUP_ANY_LOW);
-  cache.activeTimeMs += millis() + (sleepTimeSecs * 1000);
-  esp_deep_sleep_start();
-}
-
-void loop(void)
-{
-  Serial.println("Should never be printed");
+  // NOTE: The original design was for the device to use the sleep function to powerdown the MCU as well as power to the Sensor.
+  // This allowed the device to run on battery power for over a month. However the sensitivity of the sensor was greatly reduced and the variablity of the resistance readings was too great
+  // to make accurate measurements of the gas levels. The datasheet for the sensor is only valid if the power is maintained on the device and so this has been changed to delay, rather than sleep
+  // to keep the device powered when we have a good battery voltage, i.e. essentially on +5v supply. This makes the resistance readings much more stable and so sensitivity can be increased.
+  // Delay dont sleep, to keep sensor powered on
+  delay(sleepTimeSecs * 1000);
+  cache.activeTimeMs = millis();
 }
