@@ -390,6 +390,7 @@ void setup(void)
 
 void loop(void)
 {
+  cache.activeTimeMs = millis();
   D_printf("Loop start: %d - %d\n", millis(), cache.activeTimeMs);
   // See if the test button has been pressed - if so turn on the sounder
   bool inTestMode = !digitalRead(TEST_PIN);
@@ -495,7 +496,7 @@ void loop(void)
     D_println("Battery low, sleeping for longer...");
     // sleep ~3 minutes if battery is CRITICALLY_LOW_BATTERY_VOLTAGE to VERY_LOW_BATTERY_VOLTAGE
     // sleep ~1 minutes if battery is VERY_LOW_BATTERY_VOLTAGE to LOW_BATTERY_VOLTAGE
-    sleepTimeSecs = (batteryVoltage >= VERY_LOW_BATTERY_VOLTAGE) ? 5ULL :  15ULL;
+    sleepTimeSecs = (batteryVoltage >= VERY_LOW_BATTERY_VOLTAGE) ? 2 * NORMAL_TIME_TO_SLEEP :  4 * NORMAL_TIME_TO_SLEEP;
   }
   // NOTE: The original design was for the device to use the sleep function to powerdown the MCU as well as power to the Sensor.
   // This allowed the device to run on battery power for over a month. However the sensitivity of the sensor was greatly reduced and the variablity of the resistance readings was too great
@@ -503,5 +504,4 @@ void loop(void)
   // to keep the device powered when we have a good battery voltage, i.e. essentially on +5v supply. This makes the resistance readings much more stable and so sensitivity can be increased.
   // Delay dont sleep, to keep sensor powered on
   delay(sleepTimeSecs * 1000);
-  cache.activeTimeMs = millis();
 }

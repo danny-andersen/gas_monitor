@@ -60,7 +60,7 @@ void sendResults()
         {
             if (client.connect(host, httpPort))
             {
-                unsigned long now = cache.activeTimeMs + millis();
+                unsigned long now = millis();
                 long delta = now - cache.resultsTimestamp[i];
                 if (delta < 0)
                 {
